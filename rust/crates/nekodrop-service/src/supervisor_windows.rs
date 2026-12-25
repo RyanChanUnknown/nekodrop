@@ -66,6 +66,15 @@ pub struct WindowsHardwareBackend {
 fn block<T>(f: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Handle::current().block_on(f)
 }
+/// Exit is confirmed only when there is no child handle to track or the OS
+/// reports `Ok(Some(status))`. `Ok(None)` is still running, and any `Err`
+/// leaves the handle retained as possibly running (never assume exited).
+fn confirmed_exited<T, E>(status: Option<std::result::Result<Option<T>, E>>) -> bool {
+    match status {
+        None | Some(Ok(Some(_))) => true,
+        Some(Ok(None)) | Some(Err(_)) => false,
+    }
+}
 impl WindowsHardwareBackend {
     pub fn new(data: PathBuf, plugins: Vec<AdapterProfile>) -> Self {
         let (sender, receiver) = mpsc::sync_channel(4096);
@@ -540,7 +549,7 @@ impl HardwareBackend for WindowsHardwareBackend {
             },
         ));
         let exited = |child: Option<&DaemonChild>| {
-            child.is_none_or(|c| !matches!(block(c.try_exit_status()), Ok(None)))
+            confirmed_exited(child.map(|c| block(c.try_exit_status())))
         };
         let radio_gone = only || exited(children.radio.as_ref());
         let awdl_gone = exited(children.awdl.as_ref());
@@ -565,9 +574,9 @@ impl HardwareBackend for WindowsHardwareBackend {
     fn alive(&self, radio: bool) -> bool {
         let c = self.children.lock().unwrap_or_else(|e| e.into_inner());
         let child = if radio { &c.radio } else { &c.awdl };
-        child
-            .as_ref()
-            .is_some_and(|p| matches!(block(p.try_exit_status()), Ok(None)))
+        // Conservative: an unqueryable child is reported alive so callers keep
+        // its handle/state instead of treating a status error as a clean exit.
+        !confirmed_exited(child.as_ref().map(|p| block(p.try_exit_status())))
     }
     fn output(&self) -> Vec<Output> {
         self.receiver
@@ -582,6 +591,23 @@ impl HardwareBackend for WindowsHardwareBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_exited_only_accepts_missing_handle_or_exit_status() {
+        assert!(confirmed_exited::<u32, &str>(None), "no child handle");
+        assert!(
+            confirmed_exited::<u32, &str>(Some(Ok(Some(0u32)))),
+            "OS reported an exit status"
+        );
+        assert!(
+            !confirmed_exited::<u32, &str>(Some(Ok(None))),
+            "still running"
+        );
+        assert!(
+            !confirmed_exited::<u32, &str>(Some(Err("query failed"))),
+            "status error must stay retained as possibly running"
+        );
+    }
 
     #[test]
     fn awdl_metric_args_format_ipv4_and_ipv6() {
