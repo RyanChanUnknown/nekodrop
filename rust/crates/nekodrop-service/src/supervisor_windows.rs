@@ -512,11 +512,12 @@ impl HardwareBackend for WindowsHardwareBackend {
     }
     fn stop(&self, t: ChipTraits, only: bool) -> bool {
         self.awdl_gen.fetch_add(1, Ordering::AcqRel);
+        // Keep the handles in `children` during shutdown. A child that has not
+        // actually exited stays there for a later stop retry; only confirmed
+        // exits are removed and dropped. This prevents a failed stop followed
+        // by children=None from falsely reporting success.
         let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        let awdl = children.awdl.take();
-        let radio = if only { None } else { children.radio.take() };
-        drop(children);
-        if radio.is_some() && t.finish_scan_before_stop {
+        if children.radio.is_some() && t.finish_scan_before_stop {
             let start = Instant::now();
             while self.scanning.load(Ordering::Acquire) && start.elapsed().as_secs() < 15 {
                 std::thread::sleep(Duration::from_millis(100))
@@ -530,15 +531,26 @@ impl HardwareBackend for WindowsHardwareBackend {
             Kill => runner::RadioStop::Kill,
         };
         let ok = block(runner::kill_daemons(
-            radio.as_ref(),
-            awdl.as_ref(),
+            if only { None } else { children.radio.as_ref() },
+            children.awdl.as_ref(),
             runner::KillDaemonsOptions {
                 radio_stop,
                 finish_scan_before_stop: t.finish_scan_before_stop,
                 timeout_override: None,
             },
         ));
-        if !only {
+        let exited = |child: Option<&DaemonChild>| {
+            child.is_none_or(|c| !matches!(block(c.try_exit_status()), Ok(None)))
+        };
+        let radio_gone = only || exited(children.radio.as_ref());
+        let awdl_gone = exited(children.awdl.as_ref());
+        if !only && radio_gone {
+            children.radio.take();
+        }
+        if awdl_gone {
+            children.awdl.take();
+        }
+        if !only && radio_gone && awdl_gone {
             self.cleanup()
         }
         ok

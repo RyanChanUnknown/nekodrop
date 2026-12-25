@@ -427,7 +427,10 @@ impl SupervisorInner {
         .unwrap_or(6)
     }
     fn start(&mut self, restart: bool) {
-        if self.config.paused_after_quit || self.effective_mode() == NetMode::Off {
+        if self.config.paused_after_quit
+            || self.effective_mode() == NetMode::Off
+            || self.rt.dedicated.release_failed()
+        {
             return;
         }
         if self.rt.quit_return {
@@ -822,8 +825,11 @@ impl Supervisor {
         }
         self.tick(Instant::now());
         for _ in 0..15 {
-            if !self.lock().rt.stopping {
-                break;
+            {
+                let s = self.lock();
+                if !s.rt.stopping && !s.rt.dedicated.release_failed() {
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_secs(2));
             self.tick(Instant::now())
@@ -902,6 +908,16 @@ impl Supervisor {
                 let busy = cmd["busy"].as_bool().or(on).unwrap_or(false);
                 s.rt.dedicated.transfer_busy = busy;
                 replies.push(json!({"event":"airdrop-transfer","busy":busy}));
+                return replies;
+            }
+            "airdrop-retry-release" => {
+                let scheduled = self.retry_airdrop_release(&mut s, now);
+                replies.push(json!({
+                    "event":"airdrop-retry-release",
+                    "error": if scheduled { "" } else {
+                        "no AirDrop release is waiting for retry"
+                    }
+                }));
                 return replies;
             }
             "airdrop-refresh" => {

@@ -37,6 +37,10 @@ impl Supervisor {
         s.rt.card = None;
         s.rt.dedicated.held = None;
         s.rt.dedicated.paused = Some(reason);
+        s.rt.dedicated.release_retry_pause = None;
+        s.rt.dedicated.release_retry_hold = None;
+        s.rt.dedicated.release_retry_at = None;
+        s.rt.dedicated.release_retries = 0;
         s.note(detail.to_string());
     }
 
@@ -127,6 +131,34 @@ impl Supervisor {
         else {
             return error("instanceId is required for explicit AirDrop selection".into());
         };
+        if s.rt.dedicated.release_failed() {
+            // No other instance may be selected or started until the actual held
+            // card is confirmed released. Clicking the still-held card (or the
+            // explicit retry command) retries only that release.
+            let held = s.rt.dedicated.held.clone();
+            let matches_held = held.as_ref().is_some_and(|held| {
+                held.instance_id.eq_ignore_ascii_case(instance)
+                    && cmd["containerId"].as_str().map(str::trim).filter(|v| !v.is_empty())
+                        .is_none_or(|v| held.container_id.as_deref() == Some(v))
+                    && cmd["location"].as_str().map(str::trim).filter(|v| !v.is_empty())
+                        .is_none_or(|v| held.location == v)
+                    && cmd["serial"].as_str().map(str::trim).filter(|v| !v.is_empty())
+                        .is_none_or(|v| held.serial.as_deref() == Some(v))
+            });
+            if matches_held {
+                self.retry_airdrop_release(s, now);
+                return vec![json!({
+                    "event":"card-manual",
+                    "error":"",
+                    "selected":instance,
+                    "releaseRetry":true
+                })];
+            }
+            return error(
+                "AirDrop card release is not confirmed; retry release of the held card first"
+                    .into(),
+            );
+        }
         let interfaces = self.hw.airdrop_interfaces();
         let identity = match airdrop::resolve_identity(
             &CardKey { instance_id: instance.to_string() },
@@ -239,6 +271,24 @@ impl Supervisor {
         explicit: bool,
     ) -> Vec<Value> {
         let mut error = String::new();
+        if s.rt.dedicated.release_failed() {
+            let detail = s
+                .rt
+                .dedicated
+                .paused
+                .as_ref()
+                .map(PauseReason::detail)
+                .unwrap_or_else(|| "AirDrop card release is not confirmed".into());
+            return if explicit {
+                vec![json!({
+                    "event":"airdrop-refresh",
+                    "error":detail,
+                    "airdrop":s.rt.dedicated.to_json()
+                })]
+            } else {
+                Vec::new()
+            };
+        }
         let interfaces = self.hw.airdrop_interfaces();
         if let Some(selected) = s.rt.dedicated.selected.clone() {
             match airdrop::identity_status(&selected, &interfaces) {
@@ -275,6 +325,9 @@ impl Supervisor {
         detail: &str,
         now: Instant,
     ) {
+        if s.rt.dedicated.release_failed() {
+            return;
+        }
         s.detail = detail.to_string();
         s.state = RadioState::Error;
         s.rt.hold = true;
@@ -317,6 +370,44 @@ impl Supervisor {
         }
     }
 
+    /// Queue a release retry for the card that is actually still held. This
+    /// never starts, selects or looks up another card.
+    pub(super) fn retry_airdrop_release(&self, s: &mut SupervisorInner, now: Instant) -> bool {
+        if !s.rt.dedicated.release_failed()
+            || s.rt.card.is_none()
+            || s.rt.pending.is_some()
+            || (s.rt.dedicated.transfer_busy && !s.rt.shutdown)
+        {
+            return false;
+        }
+        s.rt.dedicated.release_retry_at = None;
+        s.rt.dedicated.last_refresh = Some(now);
+        s.rt.hold = true;
+        s.note("retrying AirDrop release; keeping the held card until the plugin is confirmed exited");
+        s.queue(Work::Return);
+        true
+    }
+
+    pub(super) fn retry_dedicated_release_if_due(&self, now: Instant) {
+        let mut s = self.lock();
+        if !s.rt.dedicated.is_dedicated_mode()
+            || !s.rt.dedicated.release_failed()
+            || s.rt.card.is_none()
+            || s.rt.pending.is_some()
+            || (s.rt.dedicated.transfer_busy && !s.rt.shutdown)
+        {
+            return;
+        }
+        let due = s.rt.shutdown
+            || s.rt
+                .dedicated
+                .release_retry_at
+                .is_some_and(|t| now >= t);
+        if due {
+            self.retry_airdrop_release(&mut s, now);
+        }
+    }
+
     /// Launch only the explicitly selected USB AirDrop instance. Uses upstream
     /// find(Some(instance)), firmware check and RadioLaunch planning; never
     /// enters the generic vendor/proxy/station/restore paths or find(None).
@@ -328,7 +419,7 @@ impl Supervisor {
     ) -> Result<()> {
         let (profile, identity) = {
             let s = self.lock();
-            if s.rt.epoch != epoch {
+            if s.rt.epoch != epoch || s.rt.dedicated.release_failed() {
                 return Ok(());
             }
             (self.dedicated_profile(&s), s.rt.dedicated.selected.clone())
@@ -532,13 +623,72 @@ impl Supervisor {
             s.rt.retained = false;
             (s.rt.card.clone(), s.traits())
         };
-        if card.is_some() {
+        let released = if card.is_some() {
             let _ = self.hw.stop(traits, false);
-        }
+            // Forced termination of a Kill-mode plugin can return clean=false
+            // even after it exited, while a retained stuck child makes alive()
+            // true. Only confirmed process exit counts as release.
+            !self.hw.alive(true) && !self.hw.alive(false)
+        } else {
+            true
+        };
         let mut s = self.lock();
         if s.rt.epoch != epoch {
             return Ok(());
         }
+        if !released {
+            let held_instance = s
+                .rt
+                .dedicated
+                .held
+                .as_ref()
+                .map(|h| h.instance_id.clone())
+                .or_else(|| card.as_ref().map(|c| c.instance_id.clone()))
+                .unwrap_or_else(|| "held AirDrop card".into());
+            let detail = format!(
+                "AirDrop release failed: the plugin process for {held_instance} is still running; the card remains held. Retry release before selecting or starting another card."
+            );
+            if !s.rt.dedicated.release_failed() {
+                s.rt.dedicated.release_retry_pause = s.rt.dedicated.paused.clone();
+                s.rt.dedicated.release_retry_hold = Some(s.rt.hold);
+                s.rt.dedicated.release_retries = 0;
+            }
+            s.rt.dedicated.paused = Some(PauseReason::ReleaseFailed(detail.clone()));
+            s.rt.dedicated.last_refresh = Some(now);
+            s.state = RadioState::Error;
+            s.detail = detail.clone();
+            s.rt.hold = true;
+            s.rt.retry_at = None;
+            s.rt.stopping = false;
+            s.mode_changing = false;
+            s.rt.quit_return = false;
+            // Keep the actual card, held identity, selection and resume intent
+            // intact until a later stop confirms that the old process exited.
+            const MAX_AUTO_RETRIES: u8 = 2;
+            if s.rt.dedicated.release_retries < MAX_AUTO_RETRIES {
+                let attempt = s.rt.dedicated.release_retries;
+                s.rt.dedicated.release_retries += 1;
+                s.rt.dedicated.release_retry_at =
+                    Some(now + Duration::from_secs(1u64 << attempt));
+            } else {
+                s.rt.dedicated.release_retry_at = None;
+            }
+            s.note(detail.clone());
+            return Err(detail.into());
+        }
+        if s.rt.dedicated.release_failed() {
+            let restored_pause = s.rt.dedicated.release_retry_pause.take();
+            let restored_hold = s
+                .rt
+                .dedicated
+                .release_retry_hold
+                .take()
+                .unwrap_or(s.rt.hold);
+            s.rt.dedicated.paused = restored_pause;
+            s.rt.hold = restored_hold;
+        }
+        s.rt.dedicated.release_retry_at = None;
+        s.rt.dedicated.release_retries = 0;
         s.rt.proxy_ready = false;
         s.rt.bind_attempted = false;
         s.rt.card = None;

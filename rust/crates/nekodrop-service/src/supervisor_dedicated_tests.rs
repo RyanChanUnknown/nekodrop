@@ -695,3 +695,235 @@ fn production_hot_unplug_and_replug_same_instance_requires_explicit_reselect() {
         assert!(!ops.contains(&forbidden.into()), "unexpected {forbidden}: {ops:?}");
     }
 }
+
+#[test]
+fn production_release_failure_retains_held_card_and_retries_two_false_then_true() {
+    let (s, h, t, _tmp) = active_card(MT_A);
+    h.set_stop_failures(2);
+    let tf = t + Duration::from_millis(30);
+    s.dispatch(1, &json!({"do":"stop"}), tf);
+    let first_tick = tf + Duration::from_millis(1);
+    s.tick(first_tick);
+    let snap = s.snapshot();
+    assert_eq!(snap["radio"], "error");
+    assert_eq!(snap["airdrop"]["paused"], "releaseFailed");
+    assert_eq!(snap["airdrop"]["held"]["instanceId"], MT_A);
+    assert_eq!(snap["airdrop"]["selected"]["instanceId"], MT_A);
+    assert_eq!(snap["airdrop"]["active"], false);
+    let detail = snap["airdrop"]["pauseDetail"].as_str().unwrap();
+    assert!(detail.contains(MT_A) && detail.contains("still running"), "{detail}");
+    assert_eq!(s.lock().rt.card.as_ref().unwrap().instance_id, MT_A);
+    let ops = h.ops();
+    assert_eq!(count(&ops, "kill"), 1);
+    assert_eq!(count(&ops, "radio"), 1);
+
+    // The first automatic retry is not due yet.
+    s.tick(first_tick + Duration::from_millis(900));
+    assert_eq!(count(&h.ops(), "kill"), 1);
+    assert_eq!(s.snapshot()["airdrop"]["held"]["instanceId"], MT_A);
+
+    // First retry: second false, still held and still no launch/fallback.
+    let second_tick = first_tick + Duration::from_millis(1001);
+    s.tick(second_tick);
+    let snap = s.snapshot();
+    assert_eq!(snap["airdrop"]["paused"], "releaseFailed");
+    assert_eq!(snap["airdrop"]["held"]["instanceId"], MT_A);
+    assert_eq!(s.lock().rt.card.as_ref().unwrap().instance_id, MT_A);
+    let ops = h.ops();
+    assert_eq!(count(&ops, "kill"), 2);
+    assert_eq!(count(&ops, "radio"), 1);
+
+    // Second retry is delayed; then true confirms exit and only then clears held.
+    s.tick(second_tick + Duration::from_millis(1999));
+    assert_eq!(count(&h.ops(), "kill"), 2);
+    s.tick(second_tick + Duration::from_millis(2000));
+    let snap = s.snapshot();
+    assert_eq!(snap["radio"], "off");
+    assert_eq!(snap["airdrop"]["paused"], Value::Null);
+    assert_eq!(snap["airdrop"]["held"], Value::Null);
+    assert_eq!(snap["airdrop"]["selected"]["instanceId"], MT_A);
+    assert!(s.lock().rt.card.is_none());
+    let ops = h.ops();
+    assert_eq!(count(&ops, "kill"), 3);
+    assert_eq!(count(&ops, "radio"), 1, "retry must not launch another radio");
+    for forbidden in ["proxy", "vendor", "backup", "restore-ipv4", "restore-wlan", "restart"] {
+        assert!(!ops.contains(&forbidden.into()), "unexpected {forbidden}: {ops:?}");
+    }
+}
+
+#[test]
+fn production_release_failure_blocks_switch_refresh_retry_while_busy_then_explicit_retry() {
+    let (s, h, t, _tmp) = active_card(MT_A);
+    h.set_stop_failures(1);
+    let tf = t + Duration::from_millis(30);
+    s.dispatch(1, &json!({"do":"stop"}), tf);
+    s.tick(tf + Duration::from_millis(1));
+    assert_eq!(s.snapshot()["airdrop"]["paused"], "releaseFailed");
+
+    let switch = select(&s, MT_B, tf + Duration::from_millis(10));
+    assert!(switch[0]["error"].as_str().unwrap().contains("release"));
+    let refresh = s.dispatch(1, &json!({"do":"airdrop-refresh"}), tf + Duration::from_millis(11));
+    assert!(refresh[0]["error"].as_str().unwrap().contains("still running"));
+    s.dispatch(1, &json!({"do":"wake"}), tf + Duration::from_millis(12));
+    s.tick(tf + Duration::from_millis(100));
+    let snap = s.snapshot();
+    assert_eq!(snap["airdrop"]["paused"], "releaseFailed");
+    assert_eq!(snap["airdrop"]["held"]["instanceId"], MT_A);
+    assert_eq!(count(&h.ops(), "radio"), 1);
+    assert_eq!(count(&h.ops(), "kill"), 1);
+
+    // A transfer blocks even the explicit release retry and automatic retry.
+    s.dispatch(1, &json!({"do":"airdrop-transfer","busy":true}), tf + Duration::from_millis(110));
+    let busy_retry = s.dispatch(1, &json!({"do":"airdrop-retry-release"}), tf + Duration::from_millis(111));
+    assert!(!busy_retry[0]["error"].as_str().unwrap().is_empty());
+    let busy_select = select(&s, MT_A, tf + Duration::from_millis(112));
+    assert!(busy_select[0]["error"].as_str().unwrap().contains("transfer"));
+    s.tick(tf + Duration::from_millis(1500));
+    assert_eq!(count(&h.ops(), "kill"), 1);
+    assert_eq!(s.snapshot()["airdrop"]["held"]["instanceId"], MT_A);
+
+    s.dispatch(1, &json!({"do":"airdrop-transfer","busy":false}), tf + Duration::from_millis(1600));
+    let retry = s.dispatch(1, &json!({"do":"airdrop-retry-release"}), tf + Duration::from_millis(1601));
+    assert_eq!(retry[0]["error"], "");
+    assert_eq!(s.snapshot()["airdrop"]["held"]["instanceId"], MT_A, "not cleared before stop");
+    s.tick(tf + Duration::from_millis(1602));
+    let snap = s.snapshot();
+    assert_eq!(snap["radio"], "off");
+    assert_eq!(snap["airdrop"]["paused"], Value::Null);
+    assert_eq!(snap["airdrop"]["held"], Value::Null);
+    assert!(s.lock().rt.card.is_none());
+    assert_eq!(count(&h.ops(), "kill"), 2);
+    assert_eq!(count(&h.ops(), "radio"), 1);
+}
+
+#[test]
+fn production_release_failure_fault_keeps_card_and_held_row_retry_restores_fault_pause() {
+    let (s, h, t, _tmp) = active_card(MT_A);
+    h.set_stop_failures(1);
+    let tf = t + Duration::from_millis(30);
+    h.line(r#"{"v":1,"event":"fault","kind":"usb","detail":"fixture fault"}"#);
+    s.tick(tf);
+    let snap = s.snapshot();
+    assert_eq!(snap["radio"], "error");
+    assert_eq!(snap["airdrop"]["paused"], "releaseFailed");
+    assert_eq!(snap["airdrop"]["held"]["instanceId"], MT_A);
+    assert_eq!(s.lock().rt.card.as_ref().unwrap().instance_id, MT_A);
+    assert_eq!(count(&h.ops(), "kill"), 1);
+    assert_eq!(count(&h.ops(), "radio"), 1);
+
+    // Clicking the held row is the explicit retry; selecting another is rejected.
+    let other = select(&s, MT_B, tf + Duration::from_millis(5));
+    assert!(other[0]["error"].as_str().unwrap().contains("release"));
+    let retry = select(&s, MT_A, tf + Duration::from_millis(6));
+    assert_eq!(retry[0]["error"], "");
+    assert_eq!(retry[0]["releaseRetry"], true);
+    s.tick(tf + Duration::from_millis(7));
+    let snap = s.snapshot();
+    assert_eq!(snap["radio"], "error");
+    assert_eq!(snap["airdrop"]["paused"], "radioFault");
+    assert_eq!(snap["airdrop"]["held"], Value::Null);
+    assert_eq!(snap["detail"], "fixture fault");
+    assert_eq!(count(&h.ops(), "kill"), 2);
+    assert_eq!(count(&h.ops(), "radio"), 1);
+    // Fault pause still requires explicit reselect; no auto relaunch.
+    s.dispatch(1, &json!({"do":"wake"}), tf + Duration::from_secs(3));
+    s.tick(tf + Duration::from_secs(3));
+    assert_eq!(count(&h.ops(), "radio"), 1);
+}
+
+#[test]
+fn production_sleep_release_failure_keeps_held_card_until_retry_restores_suspended_pause() {
+    let (s, h, t, _tmp) = active_card(MT_A);
+    h.set_stop_failures(1);
+    let sleep = t + Duration::from_secs(10);
+    s.woke(sleep);
+    s.tick(sleep + Duration::from_millis(1));
+    let snap = s.snapshot();
+    assert_eq!(snap["radio"], "error");
+    assert_eq!(snap["airdrop"]["paused"], "releaseFailed");
+    assert_eq!(snap["airdrop"]["suspended"], true);
+    assert_eq!(snap["airdrop"]["held"]["instanceId"], MT_A);
+    assert_eq!(s.lock().rt.card.as_ref().unwrap().instance_id, MT_A);
+    assert_eq!(count(&h.ops(), "kill"), 1);
+
+    // Before the automatic retry is due, wake must not clear or relaunch.
+    s.dispatch(1, &json!({"do":"wake"}), sleep + Duration::from_millis(100));
+    s.tick(sleep + Duration::from_millis(100));
+    assert_eq!(s.snapshot()["airdrop"]["held"]["instanceId"], MT_A);
+    assert_eq!(count(&h.ops(), "radio"), 1);
+
+    // Retry confirms exit; the original sleep pause remains and still blocks wake.
+    s.tick(sleep + Duration::from_millis(1100));
+    let snap = s.snapshot();
+    assert_eq!(snap["radio"], "error");
+    assert_eq!(snap["airdrop"]["paused"], "suspended");
+    assert_eq!(snap["airdrop"]["suspended"], true);
+    assert_eq!(snap["airdrop"]["held"], Value::Null);
+    assert!(s.lock().rt.card.is_none());
+    assert_eq!(count(&h.ops(), "kill"), 2);
+    assert_eq!(count(&h.ops(), "radio"), 1);
+    s.dispatch(1, &json!({"do":"wake"}), sleep + Duration::from_millis(1200));
+    s.tick(sleep + Duration::from_millis(1200));
+    assert_eq!(count(&h.ops(), "radio"), 1);
+    let again = select(&s, MT_A, sleep + Duration::from_millis(1300));
+    assert_eq!(again[0]["error"], "");
+    s.tick(sleep + Duration::from_millis(1301));
+    assert_eq!(count(&h.ops(), "radio"), 2);
+    assert_eq!(s.snapshot()["airdrop"]["held"]["instanceId"], MT_A);
+}
+
+#[test]
+fn production_idle_switch_release_failure_holds_old_card_before_new_launch() {
+    let (s, h, t, _tmp) = active_card(MT_A);
+    h.set_stop_failures(1);
+    let tf = t + Duration::from_millis(30);
+    let accepted = select(&s, MT_B, tf);
+    assert_eq!(accepted[0]["error"], "");
+    s.tick(tf + Duration::from_millis(1));
+    let snap = s.snapshot();
+    assert_eq!(snap["airdrop"]["paused"], "releaseFailed");
+    assert_eq!(snap["airdrop"]["held"]["instanceId"], MT_A);
+    assert_eq!(snap["airdrop"]["selected"]["instanceId"], MT_B);
+    assert_eq!(s.lock().rt.card.as_ref().unwrap().instance_id, MT_A);
+    let ops = h.ops();
+    assert_eq!(count(&ops, "kill"), 1);
+    assert_eq!(count(&ops, "radio"), 1, "new card must not launch before old exits");
+
+    // Retry confirms A exited, then the already-requested B launch runs next tick.
+    s.tick(tf + Duration::from_millis(1001));
+    assert!(s.lock().rt.card.is_none());
+    assert_eq!(s.snapshot()["airdrop"]["held"], Value::Null);
+    let ops = h.ops();
+    assert_eq!(count(&ops, "kill"), 2);
+    assert_eq!(count(&ops, "radio"), 1);
+    s.tick(tf + Duration::from_millis(1002));
+    let ops = h.ops();
+    assert_eq!(count(&ops, "radio"), 2);
+    let launch = h.last_launch().unwrap();
+    assert_eq!(arg_value(&launch, "--card-instance"), Some(MT_B));
+    let snap = s.snapshot();
+    assert_eq!(snap["airdrop"]["held"]["instanceId"], MT_B);
+    assert_eq!(snap["airdrop"]["paused"], Value::Null);
+    let first_kill = ops.iter().rposition(|o| o == "kill").unwrap();
+    let last_radio = ops.iter().rposition(|o| o == "radio").unwrap();
+    assert!(first_kill < last_radio);
+    for forbidden in ["proxy", "vendor", "backup", "restore-ipv4", "restore-wlan", "restart"] {
+        assert!(!ops.contains(&forbidden.into()), "unexpected {forbidden}: {ops:?}");
+    }
+}
+
+#[test]
+fn production_shutdown_release_failure_retries_same_card_and_does_not_resume() {
+    let (s, h, _t, _tmp) = active_card(MT_A);
+    h.set_stop_failures(1);
+    // The first stop fails; shutdown keeps ticking past the failed Return and
+    // confirms the same card's exit on the retry before returning.
+    s.shutdown();
+    let snap = s.snapshot();
+    assert_eq!(snap["radio"], "off");
+    assert_eq!(snap["airdrop"]["paused"], Value::Null);
+    assert_eq!(snap["airdrop"]["held"], Value::Null);
+    assert!(s.lock().rt.card.is_none());
+    assert_eq!(count(&h.ops(), "kill"), 2);
+    assert_eq!(count(&h.ops(), "radio"), 1, "shutdown must not relaunch");
+}

@@ -2,6 +2,9 @@
 use super::*;
 impl SupervisorInner {
     pub(super) fn relaunch(&mut self) {
+        if self.rt.dedicated.release_failed() {
+            return;
+        }
         if self.rt.wanted
             && !self.rt.retained
             && !self.rt.stopping

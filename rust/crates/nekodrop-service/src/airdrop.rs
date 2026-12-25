@@ -252,6 +252,11 @@ pub struct DedicatedState {
     pub suspended: bool,
     pub paused: Option<PauseReason>,
     pub last_refresh: Option<std::time::Instant>,
+    /// State from before a failed release, restored only after confirmed exit.
+    pub release_retry_pause: Option<PauseReason>,
+    pub release_retry_hold: Option<bool>,
+    pub release_retry_at: Option<std::time::Instant>,
+    pub release_retries: u8,
 }
 
 impl DedicatedState {
@@ -290,6 +295,10 @@ impl DedicatedState {
         self.suspended || self.paused.is_some()
     }
 
+    pub fn release_failed(&self) -> bool {
+        matches!(self.paused, Some(PauseReason::ReleaseFailed(_)))
+    }
+
     pub fn pause(&mut self, reason: PauseReason) {
         self.paused = Some(reason);
     }
@@ -300,6 +309,10 @@ impl DedicatedState {
         self.held = None;
         self.transfer_busy = false;
         self.last_refresh = None;
+        self.release_retry_pause = None;
+        self.release_retry_hold = None;
+        self.release_retry_at = None;
+        self.release_retries = 0;
     }
 
     pub fn selected_json(&self) -> Option<serde_json::Value> {

@@ -11,6 +11,8 @@ struct Sim {
     proxy: bool,
     /// The next radio stop is unclean.
     dirty: bool,
+    /// Number of next stop calls that fail and leave the radio running.
+    stop_failures: u32,
     /// Device restarts until the Windows driver starts.
     code10: u32,
     // SetupAPI can succeed while the vendor driver reports Code 10.
@@ -77,6 +79,10 @@ impl MockHardwareBackend {
     }
     pub fn set_fail_radio(&self, fail: bool) {
         self.state().fail_radio = fail;
+    }
+    /// Simulates a release that fails while the old radio process stays alive.
+    pub fn set_stop_failures(&self, failures: u32) {
+        self.state().stop_failures = failures;
     }
     pub fn ops(&self) -> Vec<String> {
         self.state().ops.clone()
@@ -310,6 +316,10 @@ impl HardwareBackend for MockHardwareBackend {
             m.ops.push("stop-awdl".into())
         } else if m.radio || m.awdl {
             m.ops.push("kill".into());
+            if m.stop_failures > 0 {
+                m.stop_failures -= 1;
+                return false;
+            }
             clean = !(m.radio && std::mem::take(&mut m.dirty));
             m.radio = false
         }

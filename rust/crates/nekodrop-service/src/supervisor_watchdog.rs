@@ -117,6 +117,21 @@ impl SupervisorInner {
             // Dedicated USB AirDrop card: release only the actual held card via
             // the upstream Return path, then pause for explicit reselect. No
             // automatic retry and no fallback to another card.
+            if self.rt.dedicated.release_failed() {
+                self.state = RadioState::Error;
+                self.detail = detail.clone();
+                self.mode_changing = false;
+                self.rt.hold = true;
+                self.rt.retry_at = None;
+                self.rt.dedicated.last_refresh = Some(now);
+                self.note(detail);
+                // A fault over a still-held card only retries the same card's
+                // release; it never replaces the ReleaseFailed pause reason.
+                if self.rt.pending.is_none() {
+                    self.queue(Work::Return);
+                }
+                return;
+            }
             let reason = if self.state == RadioState::Starting {
                 crate::airdrop::PauseReason::BackendTakeFailed(detail.clone())
             } else {
@@ -179,6 +194,9 @@ impl SupervisorInner {
             return false;
         }
         if self.rt.dedicated.is_dedicated_mode() {
+            if self.rt.dedicated.release_failed() {
+                return false;
+            }
             if self.rt.card.is_some()
                 && matches!(self.state, RadioState::On | RadioState::Starting)
             {
@@ -726,6 +744,7 @@ impl Supervisor {
             }
         }
         self.refresh_dedicated_if_due(now);
+        self.retry_dedicated_release_if_due(now);
         let _gate = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         let before = self.snapshot();
         for output in self.hw.output() {
