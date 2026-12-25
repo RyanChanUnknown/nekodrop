@@ -21,10 +21,12 @@ struct Sim {
     no_gateway: bool,
     restore_fail: bool,
     fail_proxy: bool,
+    fail_radio: bool,
     no_auto_saved: bool,
     wired: bool,
     ipv6_repair: Option<crate::awdl_ipv6::Ipv6>,
     last_launch: Option<RadioLaunch>,
+    airdrop_interfaces: Vec<crate::airdrop::InterfaceInfo>,
 }
 pub struct MockHardwareBackend {
     profile: AdapterProfile,
@@ -67,6 +69,21 @@ impl MockHardwareBackend {
             assert!(all.any(|x| x == op), "missing {op} in {:?}", m.ops)
         }
     }
+    pub fn set_airdrop_interfaces(&self, list: Vec<crate::airdrop::InterfaceInfo>) {
+        self.state().airdrop_interfaces = list;
+    }
+    pub fn set_radio_alive(&self, alive: bool) {
+        self.state().radio = alive;
+    }
+    pub fn set_fail_radio(&self, fail: bool) {
+        self.state().fail_radio = fail;
+    }
+    pub fn ops(&self) -> Vec<String> {
+        self.state().ops.clone()
+    }
+    pub fn last_launch(&self) -> Option<RadioLaunch> {
+        self.state().last_launch.clone()
+    }
 }
 impl HardwareBackend for MockHardwareBackend {
     fn bind_pending(&self, _: &CardInfo) -> bool {
@@ -97,14 +114,28 @@ impl HardwareBackend for MockHardwareBackend {
     fn persist(&self, _: &ServiceConfig) {
         self.record("save")
     }
-    fn find(&self, _: Option<&str>) -> Option<CardInfo> {
+    fn find(&self, id: Option<&str>) -> Option<CardInfo> {
         self.record("find");
-        let (proxy, failed) = {
+        let (proxy, failed, instance_id) = {
             let m = self.state();
-            (m.proxy, !m.proxy && m.code10 > 0)
+            let instance_id = match id {
+                Some(id) => {
+                    if !id.eq_ignore_ascii_case("PCI\\mock")
+                        && !m
+                            .airdrop_interfaces
+                            .iter()
+                            .any(|r| r.instance_id.eq_ignore_ascii_case(id))
+                    {
+                        return None;
+                    }
+                    id.to_string()
+                }
+                None => "PCI\\mock".to_string(),
+            };
+            (m.proxy, !m.proxy && m.code10 > 0, instance_id)
         };
         Some(CardInfo {
-            instance_id: "PCI\\mock".into(),
+            instance_id,
             hardware_id: self.profile.hardware_id(),
             profile: self.profile.clone(),
             service: if proxy {
@@ -126,6 +157,10 @@ impl HardwareBackend for MockHardwareBackend {
             name: "mock".into(),
             recognized: true,
         }]
+    }
+    fn airdrop_interfaces(&self) -> Vec<crate::airdrop::InterfaceInfo> {
+        self.record("airdrop-interfaces");
+        self.state().airdrop_interfaces.clone()
     }
     fn manual(&self, _: &str, _: &str) {
         self.record("manual")
@@ -252,6 +287,9 @@ impl HardwareBackend for MockHardwareBackend {
     fn radio(&self, launch: RadioLaunch, g: u64) -> Result<()> {
         self.record("radio");
         let mut m = self.state();
+        if m.fail_radio {
+            return Err("mock radio launch failed".into());
+        }
         m.last_launch = Some(launch);
         m.radio = true;
         m.generation = g;

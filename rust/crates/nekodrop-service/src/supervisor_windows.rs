@@ -109,7 +109,9 @@ impl WindowsHardwareBackend {
                     scan.store(text.starts_with("event: scan-started"), Ordering::Release)
                 }
             }
-            let _ = tx.try_send(Output {
+            // Blocking send: output/ready/fault lines must not be dropped when
+            // the channel is temporarily full; only failure is receiver gone.
+            let _ = tx.send(Output {
                 generation,
                 radio,
                 line,
@@ -217,6 +219,9 @@ impl HardwareBackend for WindowsHardwareBackend {
     }
     fn candidates(&self) -> Vec<CardCandidate> {
         card::candidates()
+    }
+    fn airdrop_interfaces(&self) -> Vec<crate::airdrop::InterfaceInfo> {
+        card::airdrop_interfaces(&self.plugins)
     }
     fn manual(&self, hw: &str, model: &str) {
         card::set_manual_selection(hw, model)
@@ -399,6 +404,11 @@ impl HardwareBackend for WindowsHardwareBackend {
     }
     fn ensure_firmware(&self, c: &CardInfo) -> Result<()> {
         use crate::card_catalog::ChipKind;
+        if crate::card_catalog::is_dedicated_airdrop_profile(&c.profile) {
+            // Dedicated AirDrop plugin: user-supplied firmware must already
+            // exist beside the plugin; never download or bundle it here.
+            return crate::airdrop::verify_plugin_firmware(&c.profile);
+        }
         if matches!(
             c.profile.chip,
             ChipKind::Rtl8852 | ChipKind::Rtl8821 | ChipKind::Rtl8852Usb | ChipKind::Plugin
@@ -475,7 +485,7 @@ impl HardwareBackend for WindowsHardwareBackend {
                         Ok(()) => return,
                         Err(why) if final_attempt => {
                             if awdl_gen.load(Ordering::Acquire) == token {
-                                let _ = tx.try_send(Output {
+                                let _ = tx.send(Output {
                                     generation: g,
                                     radio: false,
                                     line: format!("could not set {name} metric={AWDL_METRIC}: {why}"),
@@ -487,7 +497,7 @@ impl HardwareBackend for WindowsHardwareBackend {
                     }
                 } else if started.elapsed() >= Duration::from_secs(30) {
                     if awdl_gen.load(Ordering::Acquire) == token {
-                        let _ = tx.try_send(Output {
+                        let _ = tx.send(Output {
                             generation: g,
                             radio: false,
                             line: "could not find awdl0 adapter to set metric".into(),
